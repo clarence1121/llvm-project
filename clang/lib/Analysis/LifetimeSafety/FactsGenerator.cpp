@@ -102,6 +102,32 @@ static const Loan *createLoan(FactManager &FactMgr, const CXXNewExpr *NE) {
   return FactMgr.getLoanMgr().createLoan(Path, NE);
 }
 
+static const CFGBlock *findPredBlockForExpr(const CFGBlock *MergeBlock,
+                                            const Expr *ArmExpr) {
+  if (!ArmExpr)
+    return nullptr;
+  const Expr *Target = ArmExpr->IgnoreParenImpCasts();
+  if (const auto *OVE = dyn_cast<OpaqueValueExpr>(Target))
+    if (const Expr *Src = OVE->getSourceExpr())
+      Target = Src->IgnoreParenImpCasts();
+
+  for (const CFGBlock *Pred : MergeBlock->preds()) {
+    if (!Pred)
+      continue;
+    for (const CFGElement &Elt : *Pred) {
+      if (auto CS = Elt.getAs<CFGStmt>()) {
+        if (const auto *E = dyn_cast<Expr>(CS->getStmt())) {
+          if (E->IgnoreParenImpCasts() == Target) {
+            return Pred;
+          }
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+
 void FactsGenerator::run() {
   llvm::TimeTraceScope TimeProfile("FactGenerator");
   const CFG &Cfg = *AC.getCFG();
@@ -546,24 +572,56 @@ void FactsGenerator::VisitAbstractConditionalOperator(
   if (!hasOrigins(CO))
     return;
 
-  // For the GNU binary conditional `a ?: b`, getTrueExpr() is the
-  // OpaqueValueExpr wrapping the common subexpression.
   const Expr *TrueExpr = CO->getTrueExpr();
   const Expr *FalseExpr = CO->getFalseExpr();
 
-  const auto Preds = CurrentBlock->preds();
+  // Try to find predecessor blocks for the arms.
+  const CFGBlock *TBPred = findPredBlockForExpr(CurrentBlock, TrueExpr);
+  const CFGBlock *FBPred = findPredBlockForExpr(CurrentBlock, FalseExpr);
 
-  // Skip origin flow from conditional operator arms that cannot produce the
-  // result value: throw arms and calls to noreturn functions.
+  // Helper to generate flow facts.
+  auto HandleFlowInBlock = [&](const Expr *E, const CFGBlock *PredBlock, bool Kill) {
+    OriginList *Dst = getOriginsList(*CO);
+    OriginList *Src = getOriginsList(*E);
+    if (!Dst || !Src)
+      return;
+    assert(Dst->getLength() == Src->getLength() &&
+           "Lists must have the same length");
+
+    OriginList *CurDst = Dst;
+    OriginList *CurSrc = Src;
+    while (CurDst && CurSrc) {
+      const Fact *F = FactMgr.createFact<OriginFlowFact>(
+          CurDst->getOuterOriginID(), CurSrc->getOuterOriginID(), Kill);
+      if (PredBlock) {
+        FactMgr.appendBlockFact(PredBlock, F);
+      } else {
+        CurrentBlockFacts.push_back(const_cast<Fact *>(F));
+      }
+      CurDst = CurDst->peelOuterOrigin();
+      CurSrc = CurSrc->peelOuterOrigin();
+    }
+  };
+
+  // If we found both predecessor blocks, we can generate the flows in them.
+  // In this case, BOTH can be "Kill" flows because they are on separate paths.
+  if (TBPred && FBPred) {
+    assert(TBPred != FBPred && "Predecessor blocks must be different");
+    HandleFlowInBlock(TrueExpr, TBPred, /*Kill=*/true);
+    HandleFlowInBlock(FalseExpr, FBPred, /*Kill=*/true);
+    return;
+  }
+
+  // Fallback: generate in CurrentBlock (B3).
+  // In this case, we must use Kill for the first one and Merge for the second.
   bool TBHasEdge = true;
   bool FBHasEdge = true;
+  const auto Preds = CurrentBlock->preds();
 
   switch (CurrentBlock->pred_size()) {
   case 0:
     return;
   case 1: {
-    // For `a ?: b`, getTrueExpr() is the OpaqueValueExpr; the common
-    // subexpression it wraps is what appears in the predecessor block.
     const Expr *TrueArm = TrueExpr->IgnoreParenImpCasts();
     if (const auto *OVE = dyn_cast<OpaqueValueExpr>(TrueArm))
       if (const Expr *Src = OVE->getSourceExpr())
@@ -588,20 +646,15 @@ void FactsGenerator::VisitAbstractConditionalOperator(
   }
 
   bool FirstFlow = true;
-  auto HandleFlow = [&](const Expr *E) {
-    if (FirstFlow) {
-      killAndFlowOrigin(*CO, *E);
-      FirstFlow = false;
-    } else {
-      flowOrigin(*CO, *E);
-    }
-  };
-
-  if (TBHasEdge)
-    HandleFlow(TrueExpr);
-  if (FBHasEdge)
-    HandleFlow(FalseExpr);
+  if (TBHasEdge) {
+    HandleFlowInBlock(TrueExpr, nullptr, /*Kill=*/FirstFlow);
+    FirstFlow = false;
+  }
+  if (FBHasEdge) {
+    HandleFlowInBlock(FalseExpr, nullptr, /*Kill=*/FirstFlow);
+  }
 }
+
 
 void FactsGenerator::VisitCXXOperatorCallExpr(const CXXOperatorCallExpr *OCE) {
   // Assignment operators have special "kill-then-propagate" semantics
